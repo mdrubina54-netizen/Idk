@@ -14,6 +14,10 @@ getgenv().Config = {
     SilentAim = false,
     Magnet = false,
     MagnetStrength = 0.12, -- uncalibrated, lerp factor per frame
+    TeamCheck = false,
+    WallCheck = false,
+    UniSilent = false,
+    UniMethod = "Raycast", -- Raycast | FindPartOnRay | Mouse | CameraRay
 
     -- visuals
     Esp = false,
@@ -52,11 +56,44 @@ local cam = workspace.CurrentCamera
 ----------------------------------------------------------------------
 -- Targeting (your logic, plus alive check; shared by silent aim, magnet, esp target)
 ----------------------------------------------------------------------
+-- Team check uses Player.Team. Entities with no Player (NPCs) or games with no Teams
+-- service teams are treated as enemies, because there is nothing to compare.
+local function isTeammate(entity)
+    local pl = plrs:GetPlayerFromCharacter(entity)
+    if not pl or lplr.Team == nil then return false end
+    return pl.Team == lplr.Team
+end
+
+local wallParams = RaycastParams.new()
+wallParams.FilterType = Enum.RaycastFilterType.Exclude
+wallParams.IgnoreWater = true
+
+-- Ray from the camera to the part. Every tagged entity and the local character are excluded,
+-- so only world geometry blocks. CanCollide=false or near-transparent parts are skipped.
+local function isVisible(part, ignoreList)
+    local origin = cam.CFrame.Position
+    for _ = 1, 8 do
+        wallParams.FilterDescendantsInstances = ignoreList
+        local hit = workspace:Raycast(origin, part.Position - origin, wallParams)
+        if not hit then return true end
+        local inst = hit.Instance
+        if inst.CanCollide == false or inst.Transparency >= 0.9 then
+            ignoreList[#ignoreList + 1] = inst
+        else
+            return false
+        end
+    end
+    return false
+end
+
 local function findTarget()
     local center = cam.ViewportSize / 2
     local bestPart, bestDist = nil, Config.FOVRadius
-    for _, entity in ipairs(cs:GetTagged("Entity")) do
+    local tagged = cs:GetTagged("Entity")
+    local ignoreList
+    for _, entity in ipairs(tagged) do
         if entity == lplr.Character then continue end
+        if Config.TeamCheck and isTeammate(entity) then continue end
         local hum = entity:FindFirstChildOfClass("Humanoid")
         if hum and hum.Health <= 0 then continue end
         local part = entity:FindFirstChild(Config.HitPart, true)
@@ -64,7 +101,17 @@ local function findTarget()
         local sp, onScreen = cam:WorldToViewportPoint(part.Position)
         if not onScreen then continue end
         local d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
-        if d < bestDist then bestDist, bestPart = d, part end
+        if d < bestDist then
+            if Config.WallCheck then
+                if not ignoreList then
+                    ignoreList = table.clone(tagged)
+                    if lplr.Character then ignoreList[#ignoreList + 1] = lplr.Character end
+                    ignoreList[#ignoreList + 1] = cam
+                end
+                if not isVisible(part, ignoreList) then continue end
+            end
+            bestDist, bestPart = d, part
+        end
     end
     return bestPart
 end
@@ -134,6 +181,106 @@ do
     silentReady = ok
     if not ok then warn("[Wrench] silent aim backend failed to install: " .. tostring(err)) end
 end
+
+----------------------------------------------------------------------
+-- Silent Aim 2 (Universal): redirects whichever aiming query the game uses.
+-- Which method a given game uses is unknown here, so it is selectable:
+--   Raycast       workspace:Raycast(origin, direction, params)
+--   FindPartOnRay workspace:FindPartOnRay / WithIgnoreList / WithWhitelist
+--   Mouse         Mouse.Hit and Mouse.Target
+--   CameraRay     Camera:ViewportPointToRay / ScreenPointToRay
+-- Hooks install lazily, the first time the toggle is switched on.
+----------------------------------------------------------------------
+local uniAvailable = type(hookmetamethod) == "function"
+    and type(getnamecallmethod) == "function"
+    and type(setnamecallmethod) == "function"
+    and type(checkcaller) == "function"
+local uniBusy = false -- re-entrancy guard: findTarget itself raycasts and indexes
+local namecallInstalled, indexInstalled = false, false
+local mouse = lplr:GetMouse()
+local RAY_METHODS = {
+    FindPartOnRay = true,
+    FindPartOnRayWithIgnoreList = true,
+    FindPartOnRayWithWhitelist = true,
+}
+
+local function uniTarget()
+    uniBusy = true
+    local ok, t = pcall(findTarget)
+    uniBusy = false
+    if ok then return t end
+    return nil
+end
+
+local function installNamecall()
+    namecallInstalled = true
+    local ok, err = pcall(function()
+        local old
+        old = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            if Config.UniSilent and not uniBusy and (self == workspace or self == workspace.CurrentCamera)
+                and not checkcaller() then
+                local method = getnamecallmethod()
+                local mode = Config.UniMethod
+                if self == workspace and mode == "Raycast" and method == "Raycast" then
+                    local origin, direction = ...
+                    if typeof(origin) == "Vector3" and typeof(direction) == "Vector3" then
+                        local t = uniTarget()
+                        setnamecallmethod(method)
+                        if t then
+                            return old(self, origin, (t.Position - origin).Unit * direction.Magnitude, select(3, ...))
+                        end
+                    end
+                elseif self == workspace and mode == "FindPartOnRay" and RAY_METHODS[method] then
+                    local ray = ...
+                    if typeof(ray) == "Ray" then
+                        local t = uniTarget()
+                        setnamecallmethod(method)
+                        if t then
+                            local newRay = Ray.new(ray.Origin, (t.Position - ray.Origin).Unit * ray.Direction.Magnitude)
+                            return old(self, newRay, select(2, ...))
+                        end
+                    end
+                elseif self == workspace.CurrentCamera and mode == "CameraRay"
+                    and (method == "ViewportPointToRay" or method == "ScreenPointToRay") then
+                    local t = uniTarget()
+                    setnamecallmethod(method)
+                    if t then
+                        local o = self.CFrame.Position
+                        return Ray.new(o, (t.Position - o).Unit)
+                    end
+                end
+            end
+            return old(self, ...)
+        end))
+    end)
+    if not ok then warn("[Wrench] universal namecall hook failed: " .. tostring(err)) end
+end
+
+local function installIndex()
+    indexInstalled = true
+    local ok, err = pcall(function()
+        local old
+        old = hookmetamethod(game, "__index", newcclosure(function(self, key)
+            if Config.UniSilent and Config.UniMethod == "Mouse" and self == mouse and not uniBusy
+                and (key == "Hit" or key == "Target") and not checkcaller() then
+                local t = uniTarget()
+                if t then
+                    if key == "Hit" then return CFrame.new(t.Position) end
+                    return t
+                end
+            end
+            return old(self, key)
+        end))
+    end)
+    if not ok then warn("[Wrench] universal index hook failed: " .. tostring(err)) end
+end
+
+runs.Heartbeat:Connect(function()
+    if Config.UniSilent and uniAvailable then
+        if not namecallInstalled then installNamecall() end
+        if Config.UniMethod == "Mouse" and not indexInstalled then installIndex() end
+    end
+end)
 
 ----------------------------------------------------------------------
 -- UI
@@ -477,8 +624,14 @@ local extraPage = addTab("Extra")
 addSection(mainPage, "Aimbot")
 addToggle(mainPage, "Silent Aim", "SilentAim", function() return silentReady end)
 addToggle(mainPage, "Magnet Lite", "Magnet")
+addToggle(mainPage, "Team Check", "TeamCheck")
+addToggle(mainPage, "Wall Check", "WallCheck")
 addToggle(mainPage, "Show Aim FOV", "ShowFOV")
 addSlider(mainPage, "FOV", "FOVRadius", 10, 800, 5)
+
+addSection(mainPage, "Silent Aim 2 (Universal)")
+addToggle(mainPage, "Universal Silent Aim", "UniSilent", function() return uniAvailable end)
+addCycle(mainPage, "Universal Method", "UniMethod", { "Raycast", "FindPartOnRay", "Mouse", "CameraRay" })
 
 addSection(visPage, "ESP")
 addToggle(visPage, "Enable ESP", "Esp")
