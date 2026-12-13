@@ -21,11 +21,13 @@ getgenv().Config = {
 
     -- visuals
     Esp = false,
+    PlayersOnly = true, -- skip non-Player entities (bots/NPCs) in ESP
+    MaxDistance = 400, -- studs; uncalibrated, cull ESP past this to cut lag
     Line = false,
     LinePos = "Bottom", -- Top | Bottom | Side
     LineColor = Color3.fromRGB(255, 255, 255),
     Box = false,
-    BoxType = "3D", -- 3D | Corner | Filled+3D (renders filled only)
+    BoxType = "2D", -- 2D | Corner | Filled
     BoxColor = Color3.fromRGB(255, 140, 200),
     Health = false,
     HealthPos = "Left", -- Left | Right | Top | Bottom
@@ -52,6 +54,10 @@ local cs = game:GetService("CollectionService")
 local uis = game:GetService("UserInputService")
 local lplr = plrs.LocalPlayer
 local cam = workspace.CurrentCamera
+
+-- load markers: the last "[Wrench] stage" line in the console shows how far the script got
+local function stage(name) print("[Wrench] stage: " .. name) end
+stage("services ok")
 
 ----------------------------------------------------------------------
 -- Targeting (your logic, plus alive check; shared by silent aim, magnet, esp target)
@@ -119,8 +125,11 @@ end
 ----------------------------------------------------------------------
 -- Silent aim backend (isolated in pcall so the menu still loads if the game modules differ)
 ----------------------------------------------------------------------
-local silentReady = false
-do
+local silentReady = true -- becomes false only if the lazy install below fails
+local silentInstalled = false
+local function installSilent()
+    silentInstalled = true
+    stage("installing silent aim backend")
     local ok, err = pcall(function()
         local U = require(reps.Modules.Utility)
         local EL = require(reps.Modules.EnumLibrary)
@@ -180,7 +189,13 @@ do
     end)
     silentReady = ok
     if not ok then warn("[Wrench] silent aim backend failed to install: " .. tostring(err)) end
+    stage("silent aim backend install finished, ok=" .. tostring(ok))
 end
+
+runs.Heartbeat:Connect(function()
+    if Config.SilentAim and not silentInstalled then installSilent() end
+end)
+stage("targeting + silent aim defined")
 
 ----------------------------------------------------------------------
 -- Silent Aim 2 (Universal): redirects whichever aiming query the game uses.
@@ -635,11 +650,13 @@ addCycle(mainPage, "Universal Method", "UniMethod", { "Raycast", "FindPartOnRay"
 
 addSection(visPage, "ESP")
 addToggle(visPage, "Enable ESP", "Esp")
+addToggle(visPage, "Players Only", "PlayersOnly")
+addSlider(visPage, "Max Distance", "MaxDistance", 50, 2000, 50)
 addToggle(visPage, "ESP Line", "Line")
 addCycle(visPage, "Line Position", "LinePos", { "Top", "Bottom", "Side" })
 addColor(visPage, "Line Color", "LineColor")
 addToggle(visPage, "ESP Box", "Box")
-addCycle(visPage, "Box Type", "BoxType", { "3D", "Corner", "Filled+3D" })
+addCycle(visPage, "Box Type", "BoxType", { "2D", "Corner", "Filled" })
 addColor(visPage, "Box Color", "BoxColor")
 addToggle(visPage, "ESP Health", "Health")
 addCycle(visPage, "Health Position", "HealthPos", { "Left", "Right", "Top", "Bottom" })
@@ -658,6 +675,7 @@ addSlider(extraPage, "Speed Value", "SpeedValue", 16, 200, 1)
 addToggle(extraPage, "No Clip", "Noclip")
 
 selectTab("Main")
+stage("ui built")
 
 uis.InputBegan:Connect(function(i, processed)
     if not processed and i.KeyCode == Enum.KeyCode.RightShift then
@@ -692,12 +710,6 @@ end)
 -- ESP (Drawing API). Entities = CollectionService tag "Entity", same as your targeting.
 -- Everything in Visuals is gated by Enable ESP.
 ----------------------------------------------------------------------
-local BOX_EDGES = {
-    { 1, 2 }, { 3, 4 }, { 5, 6 }, { 7, 8 }, -- z
-    { 1, 3 }, { 2, 4 }, { 5, 7 }, { 6, 8 }, -- y
-    { 1, 5 }, { 2, 6 }, { 3, 7 }, { 4, 8 }, -- x
-}
-
 local pool = {}
 
 local function newEntry()
@@ -795,24 +807,21 @@ local function drawEntity(entity)
         end
     end
 
+    -- Flat 2D screen rect: 3 projections (center, top, right-edge) instead of all 8
+    -- AABB corners. Cheaper per entity, and it's a plain rectangle, not a cuboid.
     local cf, size = entity:GetBoundingBox()
-    local h = size / 2
-    local pts = {}
-    local minX, minY, maxX, maxY = math.huge, math.huge, -math.huge, -math.huge
-    for xi = 0, 1 do
-        for yi = 0, 1 do
-            for zi = 0, 1 do
-                local wp = cf * Vector3.new(h.X * (xi * 2 - 1), h.Y * (yi * 2 - 1), h.Z * (zi * 2 - 1))
-                local sp = cam:WorldToViewportPoint(wp)
-                if sp.Z <= 0 or sp.X ~= sp.X or sp.Y ~= sp.Y then return end
-                pts[xi * 4 + yi * 2 + zi + 1] = Vector2.new(sp.X, sp.Y)
-                minX, maxX = math.min(minX, sp.X), math.max(maxX, sp.X)
-                minY, maxY = math.min(minY, sp.Y), math.max(maxY, sp.Y)
-            end
-        end
-    end
+    local half = size / 2
+    local centerSp = cam:WorldToViewportPoint(cf.Position)
+    if centerSp.Z <= 0 then resetEntry(e); return end
+    local topSp = cam:WorldToViewportPoint(cf.Position + Vector3.new(0, half.Y, 0))
+    local bottomSp = cam:WorldToViewportPoint(cf.Position - Vector3.new(0, half.Y, 0))
+    local rightSp = cam:WorldToViewportPoint(cf.Position + cf.RightVector * half.X)
+
+    local minY, maxY = math.min(topSp.Y, bottomSp.Y), math.max(topSp.Y, bottomSp.Y)
+    local cx = centerSp.X
+    local halfW = math.abs(rightSp.X - cx)
+    local minX, maxX = cx - halfW, cx + halfW
     local w, hgt = maxX - minX, maxY - minY
-    local cx = (minX + maxX) / 2
 
     if Config.Line then
         local vp = cam.ViewportSize
@@ -825,8 +834,11 @@ local function drawEntity(entity)
 
     if Config.Box then
         local bt, c = Config.BoxType, Config.BoxColor
-        if bt == "3D" then
-            for _, p in ipairs(BOX_EDGES) do line(e, pts[p[1]], pts[p[2]], c) end
+        if bt == "Filled" then
+            e.fill.Position = Vector2.new(minX, minY)
+            e.fill.Size = Vector2.new(w, hgt)
+            e.fill.Color = c
+            e.fill.Visible = true
         elseif bt == "Corner" then
             local len = math.min(w, hgt) * 0.25
             local function seg(ax, ay, bx, by) line(e, Vector2.new(ax, ay), Vector2.new(bx, by), c) end
@@ -834,11 +846,11 @@ local function drawEntity(entity)
             seg(maxX, minY, maxX - len, minY); seg(maxX, minY, maxX, minY + len)
             seg(minX, maxY, minX + len, maxY); seg(minX, maxY, minX, maxY - len)
             seg(maxX, maxY, maxX - len, maxY); seg(maxX, maxY, maxX, maxY - len)
-        else -- "Filled+3D": intentionally renders only the filled box
-            e.fill.Position = Vector2.new(minX, minY)
-            e.fill.Size = Vector2.new(w, hgt)
-            e.fill.Color = c
-            e.fill.Visible = true
+        else -- "2D": plain flat rectangle, four lines
+            line(e, Vector2.new(minX, minY), Vector2.new(maxX, minY), c)
+            line(e, Vector2.new(maxX, minY), Vector2.new(maxX, maxY), c)
+            line(e, Vector2.new(maxX, maxY), Vector2.new(minX, maxY), c)
+            line(e, Vector2.new(minX, maxY), Vector2.new(minX, minY), c)
         end
     end
 
@@ -893,12 +905,17 @@ targetDot.Color = Color3.fromRGB(255, 80, 120)
 runs.RenderStepped:Connect(function()
     local seen = {}
     if Config.Esp then
+        local camPos = cam.CFrame.Position
         for _, entity in ipairs(cs:GetTagged("Entity")) do
             if entity ~= lplr.Character and entity:IsA("Model") and entity.Parent then
                 local hum = entity:FindFirstChildOfClass("Humanoid")
-                if not hum or hum.Health > 0 then
-                    seen[entity] = true
-                    drawEntity(entity)
+                local isPlayer = plrs:GetPlayerFromCharacter(entity) ~= nil
+                if (not hum or hum.Health > 0) and (not Config.PlayersOnly or isPlayer) then
+                    local root = entity:FindFirstChild("HumanoidRootPart") or entity.PrimaryPart
+                    if not root or (root.Position - camPos).Magnitude <= Config.MaxDistance then
+                        seen[entity] = true
+                        drawEntity(entity)
+                    end
                 end
             end
         end
@@ -988,4 +1005,4 @@ runs.Stepped:Connect(function()
         if d:IsA("BasePart") then d.CanCollide = false end
     end
 end)
-
+stage("done, all connections live")
