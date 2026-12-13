@@ -138,10 +138,17 @@ local function installSilent()
         local gok, gun = pcall(function()
             return require(lplr.PlayerScripts.Modules.ItemTypes.Gun)
         end)
+        -- `shooting` is true only for the duration of the FireServer call that fires the
+        -- actual shot, not for the whole time the SilentAim toggle is on. Forcing
+        -- IsFullyAiming / the raycast redirect continuously made the game treat you as
+        -- permanently fully-aimed everywhere it checks that, which is what was hiding the
+        -- weapon; scoping it to the shot instant keeps the viewmodel normal otherwise.
+        local shooting = false
+
         if gok and gun and gun.IsFullyAiming then
             local origAiming = gun.IsFullyAiming
             gun.IsFullyAiming = function(...)
-                if Config.SilentAim then return true end
+                if shooting then return true end
                 return origAiming(...)
             end
         end
@@ -160,7 +167,7 @@ local function installSilent()
 
         local origRay = GU.GetEntitiesFromRaycast
         GU.GetEntitiesFromRaycast = function(self, envID, params, origin, dir, maxDist, ...)
-            if Config.SilentAim then
+            if shooting then
                 local t = findTarget()
                 if t then
                     local dist = (t.Position - origin).Magnitude
@@ -180,7 +187,11 @@ local function installSilent()
                     local root = lplr.Character and lplr.Character:FindFirstChild("HumanoidRootPart")
                     local t = findTarget()
                     if root and t then
-                        return hook(self, objID, enumVal, CFD(root.Position, t), select(4, ...))
+                        shooting = true
+                        local ok, a, b, c, d = pcall(hook, self, objID, enumVal, CFD(root.Position, t), select(4, ...))
+                        shooting = false
+                        if not ok then error(a, 0) end
+                        return a, b, c, d
                     end
                 end
             end
@@ -758,10 +769,13 @@ end
 
 local function jointsOf(e, entity)
     local now = os.clock()
-    if not e.joints or now - e.jointsAt > 2 then
+    -- Re-scan if never scanned, every 2s once something was found, or every frame while
+    -- still empty (a freshly spawned character's limbs/joints may not exist yet, so an
+    -- early empty scan shouldn't get cached as "no skeleton" for this entity).
+    if not e.joints or (#e.joints > 0 and now - e.jointsAt > 2) or #e.joints == 0 then
         local j = {}
         for _, d in ipairs(entity:GetDescendants()) do
-            if d:IsA("Motor6D") and d.Part0 and d.Part1 then j[#j + 1] = d end
+            if (d:IsA("Motor6D") or d:IsA("Weld")) and d.Part0 and d.Part1 then j[#j + 1] = d end
         end
         e.joints, e.jointsAt = j, now
     end
