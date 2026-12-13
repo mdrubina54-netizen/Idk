@@ -1,6 +1,6 @@
--- WrenchMenu.lua
+-- WrenchMenu.lua (Rayfield build)
 -- Tabs: Main (aimbot) / Visuals (esp) / Extra (movement)
--- Silent aim backend = your original module hooks, now gated by Config.SilentAim.
+-- Silent aim backend = your original module hooks, gated by Config.SilentAim.
 -- Execute once per session (hooks cannot be unhooked here).
 
 if getgenv().WrenchLoaded then return end
@@ -14,6 +14,8 @@ getgenv().Config = {
     SilentAim = false,
     Magnet = false,
     MagnetStrength = 0.12, -- uncalibrated, lerp factor per frame
+    InstantLock = false,
+    LockKey = "Right Mouse", -- Right Mouse | Always On | Q | E | F | C | V | Left Alt
     TeamCheck = false,
     WallCheck = false,
     UniSilent = false,
@@ -21,8 +23,8 @@ getgenv().Config = {
 
     -- visuals
     Esp = false,
-    PlayersOnly = true, -- skip non-Player entities (bots/NPCs) in ESP
-    MaxDistance = 400, -- studs; uncalibrated, cull ESP past this to cut lag
+    PlayersOnly = true,
+    MaxDistance = 400, -- studs; uncalibrated
     Line = false,
     LinePos = "Bottom", -- Top | Bottom | Side
     LineColor = Color3.fromRGB(255, 255, 255),
@@ -60,10 +62,40 @@ local function stage(name) print("[Wrench] stage: " .. name) end
 stage("services ok")
 
 ----------------------------------------------------------------------
--- Targeting (your logic, plus alive check; shared by silent aim, magnet, esp target)
+-- Rayfield (your URL first, official mirror as fallback)
 ----------------------------------------------------------------------
--- Team check uses Player.Team. Entities with no Player (NPCs) or games with no Teams
--- service teams are treated as enemies, because there is nothing to compare.
+local Rayfield
+do
+    local urls = {
+        "https://raw.githubusercontent.com/SiriusSoftwareLtd/Rayfield/main/source.lua",
+        "https://sirius.menu/rayfield",
+    }
+    for _, url in ipairs(urls) do
+        local ok, lib = pcall(function() return loadstring(game:HttpGet(url))() end)
+        if ok and type(lib) == "table" then
+            Rayfield = lib
+            break
+        end
+        warn("[Wrench] Rayfield load failed from " .. url .. ": " .. tostring(lib))
+    end
+    if not Rayfield then
+        getgenv().WrenchLoaded = false -- allow re-execute
+        error("[Wrench] could not load Rayfield from any source", 0)
+    end
+end
+stage("rayfield loaded")
+
+-- own ScreenGui for Highlight instances
+local overlay = Instance.new("ScreenGui")
+overlay.Name = "WrenchOverlay"
+overlay.ResetOnSpawn = false
+if not pcall(function() overlay.Parent = (gethui and gethui()) or game:GetService("CoreGui") end) then
+    overlay.Parent = lplr:WaitForChild("PlayerGui")
+end
+
+----------------------------------------------------------------------
+-- Targeting (shared by silent aim, magnet, instant lock, esp target)
+----------------------------------------------------------------------
 local function isTeammate(entity)
     local pl = plrs:GetPlayerFromCharacter(entity)
     if not pl or lplr.Team == nil then return false end
@@ -74,8 +106,6 @@ local wallParams = RaycastParams.new()
 wallParams.FilterType = Enum.RaycastFilterType.Exclude
 wallParams.IgnoreWater = true
 
--- Ray from the camera to the part. Every tagged entity and the local character are excluded,
--- so only world geometry blocks. CanCollide=false or near-transparent parts are skipped.
 local function isVisible(part, ignoreList)
     local origin = cam.CFrame.Position
     for _ = 1, 8 do
@@ -123,9 +153,14 @@ local function findTarget()
 end
 
 ----------------------------------------------------------------------
--- Silent aim backend (isolated in pcall so the menu still loads if the game modules differ)
+-- UI toggle references (silent aim failure flips its toggle back off)
 ----------------------------------------------------------------------
-local silentReady = true -- becomes false only if the lazy install below fails
+local toggles = {}
+
+----------------------------------------------------------------------
+-- Silent aim backend (unchanged logic; isolated in pcall)
+----------------------------------------------------------------------
+local silentReady = true
 local silentInstalled = false
 local function installSilent()
     silentInstalled = true
@@ -138,11 +173,7 @@ local function installSilent()
         local gok, gun = pcall(function()
             return require(lplr.PlayerScripts.Modules.ItemTypes.Gun)
         end)
-        -- `shooting` is true only for the duration of the FireServer call that fires the
-        -- actual shot, not for the whole time the SilentAim toggle is on. Forcing
-        -- IsFullyAiming / the raycast redirect continuously made the game treat you as
-        -- permanently fully-aimed everywhere it checks that, which is what was hiding the
-        -- weapon; scoping it to the shot instant keeps the viewmodel normal otherwise.
+        -- `shooting` is true only for the duration of the FireServer call that fires the shot.
         local shooting = false
 
         if gok and gun and gun.IsFullyAiming then
@@ -199,7 +230,12 @@ local function installSilent()
         end))
     end)
     silentReady = ok
-    if not ok then warn("[Wrench] silent aim backend failed to install: " .. tostring(err)) end
+    if not ok then
+        warn("[Wrench] silent aim backend failed to install: " .. tostring(err))
+        Config.SilentAim = false
+        if toggles.SilentAim then toggles.SilentAim:Set(false) end
+        Rayfield:Notify({ Title = "Wrench", Content = "Silent aim backend failed to install (see console)", Duration = 6 })
+    end
     stage("silent aim backend install finished, ok=" .. tostring(ok))
 end
 
@@ -209,19 +245,13 @@ end)
 stage("targeting + silent aim defined")
 
 ----------------------------------------------------------------------
--- Silent Aim 2 (Universal): redirects whichever aiming query the game uses.
--- Which method a given game uses is unknown here, so it is selectable:
---   Raycast       workspace:Raycast(origin, direction, params)
---   FindPartOnRay workspace:FindPartOnRay / WithIgnoreList / WithWhitelist
---   Mouse         Mouse.Hit and Mouse.Target
---   CameraRay     Camera:ViewportPointToRay / ScreenPointToRay
--- Hooks install lazily, the first time the toggle is switched on.
+-- Silent Aim 2 (Universal), unchanged logic
 ----------------------------------------------------------------------
 local uniAvailable = type(hookmetamethod) == "function"
     and type(getnamecallmethod) == "function"
     and type(setnamecallmethod) == "function"
     and type(checkcaller) == "function"
-local uniBusy = false -- re-entrancy guard: findTarget itself raycasts and indexes
+local uniBusy = false
 local namecallInstalled, indexInstalled = false, false
 local mouse = lplr:GetMouse()
 local RAY_METHODS = {
@@ -309,417 +339,181 @@ runs.Heartbeat:Connect(function()
 end)
 
 ----------------------------------------------------------------------
--- UI
+-- Instant lock + magnet
+-- Bound to the render step just after the camera script, so the game's own camera
+-- update can't overwrite the aim in the same frame.
 ----------------------------------------------------------------------
-local C = {
-    bg = Color3.fromRGB(24, 22, 32),
-    title = Color3.fromRGB(34, 30, 46),
-    item = Color3.fromRGB(38, 34, 52),
-    bar = Color3.fromRGB(60, 54, 80),
-    accent = Color3.fromRGB(255, 140, 200),
-    text = Color3.fromRGB(235, 232, 245),
-    dim = Color3.fromRGB(160, 155, 180),
+local LOCK_KEYS = {
+    ["Right Mouse"] = { ut = Enum.UserInputType.MouseButton2 },
+    ["Q"] = { kc = Enum.KeyCode.Q },
+    ["E"] = { kc = Enum.KeyCode.E },
+    ["F"] = { kc = Enum.KeyCode.F },
+    ["C"] = { kc = Enum.KeyCode.C },
+    ["V"] = { kc = Enum.KeyCode.V },
+    ["Left Alt"] = { kc = Enum.KeyCode.LeftAlt },
 }
+local lockHeld = false
 
-local function make(class, props, parent)
-    local o = Instance.new(class)
-    for k, v in pairs(props) do o[k] = v end
-    o.Parent = parent
-    return o
+local function matchesLock(i)
+    local spec = LOCK_KEYS[Config.LockKey]
+    if not spec then return false end
+    if spec.ut then return i.UserInputType == spec.ut end
+    return i.KeyCode == spec.kc
 end
 
-local ui = Instance.new("ScreenGui")
-ui.Name = "WrenchMenu"
-ui.ResetOnSpawn = false
-ui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-if not pcall(function() ui.Parent = (gethui and gethui()) or game:GetService("CoreGui") end) then
-    ui.Parent = lplr:WaitForChild("PlayerGui")
-end
-
-local win = make("Frame", {
-    Name = "Window",
-    AnchorPoint = Vector2.new(0.5, 0.5),
-    Position = UDim2.fromScale(0.5, 0.5),
-    Size = UDim2.fromOffset(440, 340),
-    BackgroundColor3 = C.bg,
-    BorderSizePixel = 0,
-    Active = true,
-}, ui)
-make("UICorner", { CornerRadius = UDim.new(0, 8) }, win)
-
-local titleBar = make("TextLabel", {
-    Size = UDim2.new(1, 0, 0, 30),
-    BackgroundColor3 = C.title,
-    BorderSizePixel = 0,
-    Text = "  Wrench :3     [RightShift] hide",
-    TextXAlignment = Enum.TextXAlignment.Left,
-    Font = Enum.Font.GothamBold,
-    TextSize = 13,
-    TextColor3 = C.text,
-}, win)
-make("UICorner", { CornerRadius = UDim.new(0, 8) }, titleBar)
-
-do -- dragging
-    local dragging, startMouse, startPos
-    titleBar.InputBegan:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-            dragging, startMouse, startPos = true, i.Position, win.Position
-        end
-    end)
-    uis.InputChanged:Connect(function(i)
-        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-            local d = i.Position - startMouse
-            win.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
-        end
-    end)
-    uis.InputEnded:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-            dragging = false
-        end
-    end)
-end
-
-local tabColumn = make("Frame", {
-    Position = UDim2.fromOffset(6, 36),
-    Size = UDim2.new(0, 96, 1, -42),
-    BackgroundTransparency = 1,
-}, win)
-make("UIListLayout", { Padding = UDim.new(0, 4), SortOrder = Enum.SortOrder.LayoutOrder }, tabColumn)
-
-local content = make("Frame", {
-    Position = UDim2.fromOffset(108, 36),
-    Size = UDim2.new(1, -114, 1, -42),
-    BackgroundTransparency = 1,
-}, win)
-
-local counters = setmetatable({}, { __mode = "k" })
-local function nextOrder(parent)
-    local n = (counters[parent] or 0) + 1
-    counters[parent] = n
-    return n
-end
-
-local function item(parent, h)
-    local f = make("Frame", {
-        Size = UDim2.new(1, -8, 0, h),
-        BackgroundColor3 = C.item,
-        BorderSizePixel = 0,
-        LayoutOrder = nextOrder(parent),
-    }, parent)
-    make("UICorner", { CornerRadius = UDim.new(0, 5) }, f)
-    return f
-end
-
-local function fullButton(parent, text)
-    return make("TextButton", {
-        Size = UDim2.fromScale(1, 1),
-        BackgroundTransparency = 1,
-        Font = Enum.Font.Gotham,
-        TextSize = 13,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        TextColor3 = C.text,
-        Text = text,
-        AutoButtonColor = false,
-    }, parent)
-end
-
-local pages, tabButtons = {}, {}
-local function selectTab(name)
-    for n, p in pairs(pages) do p.Visible = (n == name) end
-    for n, b in pairs(tabButtons) do
-        b.BackgroundColor3 = (n == name) and C.accent or C.item
-        b.TextColor3 = (n == name) and C.bg or C.text
-    end
-end
-
-local function addTab(name)
-    local b = make("TextButton", {
-        Size = UDim2.new(1, 0, 0, 28),
-        BackgroundColor3 = C.item,
-        BorderSizePixel = 0,
-        Font = Enum.Font.GothamBold,
-        TextSize = 13,
-        TextColor3 = C.text,
-        Text = name,
-        LayoutOrder = nextOrder(tabColumn),
-    }, tabColumn)
-    make("UICorner", { CornerRadius = UDim.new(0, 5) }, b)
-    local page = make("ScrollingFrame", {
-        Size = UDim2.fromScale(1, 1),
-        BackgroundTransparency = 1,
-        BorderSizePixel = 0,
-        ScrollBarThickness = 4,
-        CanvasSize = UDim2.new(),
-        AutomaticCanvasSize = Enum.AutomaticSize.Y,
-        Visible = false,
-    }, content)
-    local layout = make("UIListLayout", {
-        Padding = UDim.new(0, 4),
-        SortOrder = Enum.SortOrder.LayoutOrder,
-        HorizontalAlignment = Enum.HorizontalAlignment.Center,
-    }, page)
-    pages[name], tabButtons[name] = page, b
-    b.MouseButton1Click:Connect(function() selectTab(name) end)
-    return page
-end
-
-local function addSection(page, text)
-    make("TextLabel", {
-        Size = UDim2.new(1, -8, 0, 20),
-        BackgroundTransparency = 1,
-        Font = Enum.Font.GothamBold,
-        TextSize = 12,
-        TextColor3 = C.accent,
-        TextXAlignment = Enum.TextXAlignment.Left,
-        Text = " " .. text,
-        LayoutOrder = nextOrder(page),
-    }, page)
-end
-
-local function addToggle(page, text, key, available)
-    local f = item(page, 28)
-    local btn = fullButton(f, "")
-    local box = make("Frame", {
-        AnchorPoint = Vector2.new(1, 0.5),
-        Position = UDim2.new(1, -8, 0.5, 0),
-        Size = UDim2.fromOffset(16, 16),
-        BorderSizePixel = 0,
-    }, f)
-    make("UICorner", { CornerRadius = UDim.new(0, 4) }, box)
-    local function refresh()
-        box.BackgroundColor3 = Config[key] and C.accent or C.bar
-        local gated = available and not available()
-        btn.Text = "  " .. text .. (gated and "  [unavailable]" or "")
-        btn.TextColor3 = gated and C.dim or C.text
-    end
-    btn.MouseButton1Click:Connect(function()
-        Config[key] = not Config[key]
-        refresh()
-    end)
-    refresh()
-end
-
-local function addCycle(page, text, key, options)
-    local f = item(page, 28)
-    local btn = fullButton(f, "")
-    local function refresh() btn.Text = "  " .. text .. ": " .. tostring(Config[key]) end
-    btn.MouseButton1Click:Connect(function()
-        local idx = table.find(options, Config[key]) or 0
-        Config[key] = options[idx % #options + 1]
-        refresh()
-    end)
-    refresh()
-end
-
-local function slider(parent, text, min, max, step, init, cb)
-    local f = item(parent, 38)
-    local lbl = make("TextLabel", {
-        Position = UDim2.fromOffset(8, 2),
-        Size = UDim2.new(1, -16, 0, 18),
-        BackgroundTransparency = 1,
-        Font = Enum.Font.Gotham,
-        TextSize = 13,
-        TextColor3 = C.text,
-        TextXAlignment = Enum.TextXAlignment.Left,
-    }, f)
-    local bar = make("Frame", {
-        Position = UDim2.fromOffset(8, 24),
-        Size = UDim2.new(1, -16, 0, 8),
-        BackgroundColor3 = C.bar,
-        BorderSizePixel = 0,
-    }, f)
-    make("UICorner", { CornerRadius = UDim.new(1, 0) }, bar)
-    local fill = make("Frame", {
-        Size = UDim2.fromScale(0, 1),
-        BackgroundColor3 = C.accent,
-        BorderSizePixel = 0,
-    }, bar)
-    make("UICorner", { CornerRadius = UDim.new(1, 0) }, fill)
-
-    local function set(v, fire)
-        v = math.clamp(math.round(v / step) * step, min, max)
-        fill.Size = UDim2.fromScale((v - min) / (max - min), 1)
-        lbl.Text = text .. ": " .. string.format("%g", v)
-        if fire then cb(v) end
-    end
-    local dragging = false
-    local function fromX(x)
-        local a = (x - bar.AbsolutePosition.X) / math.max(bar.AbsoluteSize.X, 1)
-        set(min + (max - min) * math.clamp(a, 0, 1), true)
-    end
-    bar.InputBegan:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            fromX(i.Position.X)
-        end
-    end)
-    uis.InputChanged:Connect(function(i)
-        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
-            fromX(i.Position.X)
-        end
-    end)
-    uis.InputEnded:Connect(function(i)
-        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
-            dragging = false
-        end
-    end)
-    set(init, false)
-    return function(v) set(v, false) end
-end
-
-local function addSlider(page, text, key, min, max, step)
-    slider(page, text, min, max, step, Config[key], function(v) Config[key] = v end)
-end
-
--- color dialog (HSV sliders), docked to the right of the window
-local dlg = make("Frame", {
-    Position = UDim2.new(1, 6, 0, 30),
-    Size = UDim2.fromOffset(200, 206),
-    BackgroundColor3 = C.bg,
-    BorderSizePixel = 0,
-    Visible = false,
-}, win)
-make("UICorner", { CornerRadius = UDim.new(0, 8) }, dlg)
-make("UIListLayout", {
-    Padding = UDim.new(0, 4),
-    SortOrder = Enum.SortOrder.LayoutOrder,
-    HorizontalAlignment = Enum.HorizontalAlignment.Center,
-}, dlg)
-make("UIPadding", { PaddingTop = UDim.new(0, 4) }, dlg)
-
-local dlgTitle = make("TextLabel", {
-    Size = UDim2.new(1, -8, 0, 22),
-    BackgroundTransparency = 1,
-    Font = Enum.Font.GothamBold,
-    TextSize = 13,
-    TextColor3 = C.accent,
-    Text = "Color",
-    LayoutOrder = nextOrder(dlg),
-}, dlg)
-local preview = item(dlg, 18)
-
-local curKey, curSwatch
-local hv, sv, vv = 0, 0, 1
-local function push()
-    local c = Color3.fromHSV(hv, sv, vv)
-    preview.BackgroundColor3 = c
-    if curKey then Config[curKey] = c end
-    if curSwatch then curSwatch.BackgroundColor3 = c end
-end
-local setH = slider(dlg, "Hue", 0, 1, 0.01, 0, function(v) hv = v; push() end)
-local setS = slider(dlg, "Saturation", 0, 1, 0.01, 0, function(v) sv = v; push() end)
-local setV = slider(dlg, "Value", 0, 1, 0.01, 1, function(v) vv = v; push() end)
-do
-    local closeItem = item(dlg, 24)
-    local closeBtn = fullButton(closeItem, "  close")
-    closeBtn.MouseButton1Click:Connect(function()
-        dlg.Visible = false
-        curKey, curSwatch = nil, nil
-    end)
-end
-
-local function openColor(label, key, swatch)
-    local h, s, v = Config[key]:ToHSV()
-    hv, sv, vv = h, s, v
-    setH(h); setS(s); setV(v)
-    curKey, curSwatch = key, swatch
-    dlgTitle.Text = label
-    preview.BackgroundColor3 = Config[key]
-    dlg.Visible = true
-end
-
-local function addColor(page, text, key)
-    local f = item(page, 28)
-    local btn = fullButton(f, "  " .. text)
-    local swatch = make("Frame", {
-        AnchorPoint = Vector2.new(1, 0.5),
-        Position = UDim2.new(1, -8, 0.5, 0),
-        Size = UDim2.fromOffset(26, 16),
-        BackgroundColor3 = Config[key],
-        BorderSizePixel = 0,
-    }, f)
-    make("UICorner", { CornerRadius = UDim.new(0, 4) }, swatch)
-    btn.MouseButton1Click:Connect(function() openColor(text, key, swatch) end)
-end
-
--- tabs
-local mainPage = addTab("Main")
-local visPage = addTab("Visuals")
-local extraPage = addTab("Extra")
-
-addSection(mainPage, "Aimbot")
-addToggle(mainPage, "Silent Aim", "SilentAim", function() return silentReady end)
-addToggle(mainPage, "Magnet Lite", "Magnet")
-addToggle(mainPage, "Team Check", "TeamCheck")
-addToggle(mainPage, "Wall Check", "WallCheck")
-addToggle(mainPage, "Show Aim FOV", "ShowFOV")
-addSlider(mainPage, "FOV", "FOVRadius", 10, 800, 5)
-
-addSection(mainPage, "Silent Aim 2 (Universal)")
-addToggle(mainPage, "Universal Silent Aim", "UniSilent", function() return uniAvailable end)
-addCycle(mainPage, "Universal Method", "UniMethod", { "Raycast", "FindPartOnRay", "Mouse", "CameraRay" })
-
-addSection(visPage, "ESP")
-addToggle(visPage, "Enable ESP", "Esp")
-addToggle(visPage, "Players Only", "PlayersOnly")
-addSlider(visPage, "Max Distance", "MaxDistance", 50, 2000, 50)
-addToggle(visPage, "ESP Line", "Line")
-addCycle(visPage, "Line Position", "LinePos", { "Top", "Bottom", "Side" })
-addColor(visPage, "Line Color", "LineColor")
-addToggle(visPage, "ESP Box", "Box")
-addCycle(visPage, "Box Type", "BoxType", { "2D", "Corner", "Filled" })
-addColor(visPage, "Box Color", "BoxColor")
-addToggle(visPage, "ESP Health", "Health")
-addCycle(visPage, "Health Position", "HealthPos", { "Left", "Right", "Top", "Bottom" })
-addToggle(visPage, "ESP Name", "Name")
-addCycle(visPage, "Name Position", "NamePos", { "Top", "Bottom" })
-addColor(visPage, "Name Color", "NameColor")
-addToggle(visPage, "ESP Skeleton", "Skeleton")
-addToggle(visPage, "ESP Target", "Target")
-addToggle(visPage, "Highlight Player", "Highlight")
-
-addSection(extraPage, "Movement")
-addToggle(extraPage, "Fly", "Fly")
-addSlider(extraPage, "Fly Speed", "FlySpeed", 10, 300, 5)
-addToggle(extraPage, "Speed", "Speed")
-addSlider(extraPage, "Speed Value", "SpeedValue", 16, 200, 1)
-addToggle(extraPage, "No Clip", "Noclip")
-
-selectTab("Main")
-stage("ui built")
-
-uis.InputBegan:Connect(function(i, processed)
-    if not processed and i.KeyCode == Enum.KeyCode.RightShift then
-        win.Visible = not win.Visible
-    end
+uis.InputBegan:Connect(function(i)
+    if matchesLock(i) and not uis:GetFocusedTextBox() then lockHeld = true end
 end)
+uis.InputEnded:Connect(function(i)
+    if matchesLock(i) then lockHeld = false end
+end)
+uis.WindowFocusReleased:Connect(function() lockHeld = false end)
 
-----------------------------------------------------------------------
--- FOV circle + magnet
-----------------------------------------------------------------------
 local FOV = Drawing.new("Circle")
 FOV.Color = Color3.fromRGB(255, 255, 255)
 FOV.Thickness = 1
 FOV.Filled = false
 
-runs.RenderStepped:Connect(function()
+pcall(function() runs:UnbindFromRenderStep("WrenchAim") end)
+runs:BindToRenderStep("WrenchAim", Enum.RenderPriority.Camera.Value + 1, function()
     cam = workspace.CurrentCamera
     FOV.Position = cam.ViewportSize / 2
     FOV.Radius = Config.FOVRadius
     FOV.Visible = Config.ShowFOV
 
-    if Config.Magnet then
+    local lockOn = Config.InstantLock and (Config.LockKey == "Always On" or lockHeld)
+    if lockOn or Config.Magnet then
         local t = findTarget()
         if t then
-            local goal = CFrame.lookAt(cam.CFrame.Position, t.Position)
-            cam.CFrame = cam.CFrame:Lerp(goal, Config.MagnetStrength)
+            local pos = cam.CFrame.Position
+            if (t.Position - pos).Magnitude > 1e-3 then
+                local goal = CFrame.lookAt(pos, t.Position)
+                if lockOn then
+                    cam.CFrame = goal
+                else
+                    cam.CFrame = cam.CFrame:Lerp(goal, Config.MagnetStrength)
+                end
+            end
         end
     end
 end)
 
 ----------------------------------------------------------------------
--- ESP (Drawing API). Entities = CollectionService tag "Entity", same as your targeting.
--- Everything in Visuals is gated by Enable ESP.
+-- UI (Rayfield)
+----------------------------------------------------------------------
+local Window = Rayfield:CreateWindow({
+    Name = "Wrench :3",
+    LoadingTitle = "Wrench",
+    LoadingSubtitle = "uwu",
+    ToggleUIKeybind = "RightShift",
+    ConfigurationSaving = { Enabled = false },
+    Discord = { Enabled = false },
+    KeySystem = false,
+})
+
+local function addToggle(tab, text, key, available)
+    local t
+    t = tab:CreateToggle({
+        Name = text,
+        CurrentValue = Config[key],
+        Flag = "T_" .. key,
+        Callback = function(v)
+            if v and available and not available() then
+                Config[key] = false
+                Rayfield:Notify({ Title = "Wrench", Content = text .. " is unavailable in this executor/game", Duration = 5 })
+                if t then task.defer(function() t:Set(false) end) end
+                return
+            end
+            Config[key] = v
+        end,
+    })
+    toggles[key] = t
+end
+
+local function addCycle(tab, text, key, options, onChange)
+    tab:CreateDropdown({
+        Name = text,
+        Options = options,
+        CurrentOption = { Config[key] },
+        MultipleOptions = false,
+        Flag = "D_" .. key,
+        Callback = function(o)
+            Config[key] = (type(o) == "table") and o[1] or o
+            if onChange then onChange() end
+        end,
+    })
+end
+
+local function addSlider(tab, text, key, min, max, step, suffix)
+    tab:CreateSlider({
+        Name = text,
+        Range = { min, max },
+        Increment = step,
+        Suffix = suffix or "",
+        CurrentValue = Config[key],
+        Flag = "S_" .. key,
+        Callback = function(v) Config[key] = v end,
+    })
+end
+
+local function addColor(tab, text, key)
+    tab:CreateColorPicker({
+        Name = text,
+        Color = Config[key],
+        Flag = "C_" .. key,
+        Callback = function(c) Config[key] = c end,
+    })
+end
+
+local mainTab = Window:CreateTab("Main", 4483362458)
+local visTab = Window:CreateTab("Visuals", 4483362458)
+local extraTab = Window:CreateTab("Extra", 4483362458)
+
+mainTab:CreateSection("Aimbot")
+addToggle(mainTab, "Silent Aim", "SilentAim", function() return silentReady end)
+addToggle(mainTab, "Instant Lock", "InstantLock")
+addCycle(mainTab, "Lock Key", "LockKey",
+    { "Right Mouse", "Always On", "Q", "E", "F", "C", "V", "Left Alt" },
+    function() lockHeld = false end)
+addToggle(mainTab, "Magnet Lite", "Magnet")
+addToggle(mainTab, "Team Check", "TeamCheck")
+addToggle(mainTab, "Wall Check", "WallCheck")
+addToggle(mainTab, "Show Aim FOV", "ShowFOV")
+addSlider(mainTab, "FOV", "FOVRadius", 10, 800, 5, "px")
+
+mainTab:CreateSection("Silent Aim 2 (Universal)")
+addToggle(mainTab, "Universal Silent Aim", "UniSilent", function() return uniAvailable end)
+addCycle(mainTab, "Universal Method", "UniMethod", { "Raycast", "FindPartOnRay", "Mouse", "CameraRay" })
+
+visTab:CreateSection("ESP")
+addToggle(visTab, "Enable ESP", "Esp")
+addToggle(visTab, "Players Only", "PlayersOnly")
+addSlider(visTab, "Max Distance", "MaxDistance", 50, 2000, 50, "studs")
+addToggle(visTab, "ESP Line", "Line")
+addCycle(visTab, "Line Position", "LinePos", { "Top", "Bottom", "Side" })
+addColor(visTab, "Line Color", "LineColor")
+addToggle(visTab, "ESP Box", "Box")
+addCycle(visTab, "Box Type", "BoxType", { "2D", "Corner", "Filled" })
+addColor(visTab, "Box Color", "BoxColor")
+addToggle(visTab, "ESP Health", "Health")
+addCycle(visTab, "Health Position", "HealthPos", { "Left", "Right", "Top", "Bottom" })
+addToggle(visTab, "ESP Name", "Name")
+addCycle(visTab, "Name Position", "NamePos", { "Top", "Bottom" })
+addColor(visTab, "Name Color", "NameColor")
+addToggle(visTab, "ESP Skeleton", "Skeleton")
+addToggle(visTab, "ESP Target", "Target")
+addToggle(visTab, "Highlight Player", "Highlight")
+
+extraTab:CreateSection("Movement")
+addToggle(extraTab, "Fly", "Fly")
+addSlider(extraTab, "Fly Speed", "FlySpeed", 10, 300, 5)
+addToggle(extraTab, "Speed", "Speed")
+addSlider(extraTab, "Speed Value", "SpeedValue", 16, 200, 1)
+addToggle(extraTab, "No Clip", "Noclip")
+stage("ui built")
+
+----------------------------------------------------------------------
+-- ESP (Drawing API). Entities = CollectionService tag "Entity".
 ----------------------------------------------------------------------
 local pool = {}
 
@@ -767,27 +561,90 @@ local function line(e, a, b, color)
     l.From, l.To, l.Color, l.Visible = a, b, color, true
 end
 
-local function jointsOf(e, entity)
-    local now = os.clock()
-    -- Re-scan if never scanned, every 2s once something was found, or every frame while
-    -- still empty (a freshly spawned character's limbs/joints may not exist yet, so an
-    -- early empty scan shouldn't get cached as "no skeleton" for this entity).
-    if not e.joints or (#e.joints > 0 and now - e.jointsAt > 2) or #e.joints == 0 then
-        local j = {}
-        for _, d in ipairs(entity:GetDescendants()) do
-            if (d:IsA("Motor6D") or d:IsA("Weld")) and d.Part0 and d.Part1 then j[#j + 1] = d end
+-- Skeleton bones: three sources, tried in order.
+--   1. R15 part names   2. R6 part names   3. any Motor6D / Weld / WeldConstraint joint
+-- Joint scanning alone was fragile: custom rigs often have no Motor6D, or only accessory welds.
+local R15_BONES = {
+    { "Head", "UpperTorso" }, { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+}
+local R6_BONES = {
+    { "Head", "Torso" }, { "Torso", "Left Arm" }, { "Torso", "Right Arm" },
+    { "Torso", "Left Leg" }, { "Torso", "Right Leg" },
+}
+
+local function collectNamed(entity, set)
+    local out = {}
+    for _, pair in ipairs(set) do
+        local a = entity:FindFirstChild(pair[1], true)
+        local b = entity:FindFirstChild(pair[2], true)
+        if a and b and a:IsA("BasePart") and b:IsA("BasePart") then
+            out[#out + 1] = { a, b }
         end
-        e.joints, e.jointsAt = j, now
     end
-    return e.joints
+    return out
 end
 
--- Humanoid only. If the game keeps health elsewhere the health bar stays hidden.
+local function isGear(part)
+    return part:FindFirstAncestorOfClass("Accessory") ~= nil or part:FindFirstAncestorOfClass("Tool") ~= nil
+end
+
+local function collectJoints(entity)
+    local out = {}
+    for _, d in ipairs(entity:GetDescendants()) do
+        if d:IsA("Motor6D") or d:IsA("Weld") or d:IsA("WeldConstraint") then
+            local a, b = d.Part0, d.Part1
+            if a and b and a:IsA("BasePart") and b:IsA("BasePart") and not isGear(a) and not isGear(b) then
+                out[#out + 1] = { a, b }
+            end
+        end
+    end
+    return out
+end
+
+local function bonesOf(e, entity)
+    local now = os.clock()
+    local stale = (e.bones == nil) or (now - e.bonesAt > ((#e.bones > 0) and 3 or 1))
+    if not stale then
+        for _, b in ipairs(e.bones) do
+            if not (b[1].Parent and b[2].Parent) then stale = true; break end
+        end
+    end
+    if stale then
+        local bones, mode = collectNamed(entity, R15_BONES), "R15 names"
+        if #bones < 4 then
+            bones, mode = collectNamed(entity, R6_BONES), "R6 names"
+            if #bones < 3 then
+                bones, mode = collectJoints(entity), "joints"
+            end
+        end
+        e.bones, e.bonesAt = bones, now
+        if e.lastCount ~= #bones then
+            e.lastCount = #bones
+            if #bones == 0 then
+                local names = {}
+                for _, c in ipairs(entity:GetChildren()) do
+                    if #names < 25 then names[#names + 1] = c.Name end
+                end
+                print("[Wrench] skeleton: 0 bones for " .. entity.Name .. ", children: " .. table.concat(names, ", "))
+            else
+                print("[Wrench] skeleton: " .. #bones .. " bones for " .. entity.Name .. " via " .. mode)
+            end
+        end
+    end
+    return e.bones
+end
+
 local function getHealth(entity)
     local hum = entity:FindFirstChildOfClass("Humanoid")
     if hum then return hum.Health, hum.MaxHealth end
     return nil
 end
+
+local WHITE = Color3.fromRGB(255, 255, 255)
 
 local function drawEntity(entity)
     local e = pool[entity]
@@ -800,7 +657,7 @@ local function drawEntity(entity)
             e.hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop
             e.hl.FillTransparency = 0.6
             e.hl.Adornee = entity
-            e.hl.Parent = ui
+            e.hl.Parent = overlay
         end
         e.hl.FillColor = Config.BoxColor
         e.hl.OutlineColor = Config.BoxColor
@@ -809,24 +666,22 @@ local function drawEntity(entity)
     end
 
     if Config.Skeleton then
-        for _, m in ipairs(jointsOf(e, entity)) do
-            local p0, p1 = m.Part0, m.Part1
-            if p0 and p1 and p0.Parent and p1.Parent then
+        for _, b in ipairs(bonesOf(e, entity)) do
+            local p0, p1 = b[1], b[2]
+            if p0.Parent and p1.Parent then
                 local a = cam:WorldToViewportPoint(p0.Position)
-                local b = cam:WorldToViewportPoint(p1.Position)
-                if a.Z > 0 and b.Z > 0 then
-                    line(e, Vector2.new(a.X, a.Y), Vector2.new(b.X, b.Y), Color3.fromRGB(255, 255, 255))
+                local c = cam:WorldToViewportPoint(p1.Position)
+                if a.Z > 0 and c.Z > 0 then
+                    line(e, Vector2.new(a.X, a.Y), Vector2.new(c.X, c.Y), WHITE)
                 end
             end
         end
     end
 
-    -- Flat 2D screen rect: 3 projections (center, top, right-edge) instead of all 8
-    -- AABB corners. Cheaper per entity, and it's a plain rectangle, not a cuboid.
     local cf, size = entity:GetBoundingBox()
     local half = size / 2
     local centerSp = cam:WorldToViewportPoint(cf.Position)
-    if centerSp.Z <= 0 then resetEntry(e); return end
+    if centerSp.Z <= 0 then return end -- keep skeleton lines, skip the rect-based parts
     local topSp = cam:WorldToViewportPoint(cf.Position + Vector3.new(0, half.Y, 0))
     local bottomSp = cam:WorldToViewportPoint(cf.Position - Vector3.new(0, half.Y, 0))
     local rightSp = cam:WorldToViewportPoint(cf.Position + cf.RightVector * half.X)
@@ -860,7 +715,7 @@ local function drawEntity(entity)
             seg(maxX, minY, maxX - len, minY); seg(maxX, minY, maxX, minY + len)
             seg(minX, maxY, minX + len, maxY); seg(minX, maxY, minX, maxY - len)
             seg(maxX, maxY, maxX - len, maxY); seg(maxX, maxY, maxX, maxY - len)
-        else -- "2D": plain flat rectangle, four lines
+        else
             line(e, Vector2.new(minX, minY), Vector2.new(maxX, minY), c)
             line(e, Vector2.new(maxX, minY), Vector2.new(maxX, maxY), c)
             line(e, Vector2.new(maxX, maxY), Vector2.new(minX, maxY), c)
@@ -958,7 +813,7 @@ runs.RenderStepped:Connect(function()
 end)
 
 ----------------------------------------------------------------------
--- Extra: fly / speed / noclip
+-- Extra: fly / speed / noclip (unchanged)
 ----------------------------------------------------------------------
 local flyBV
 local baseWalk
